@@ -24,5 +24,7 @@ internal struct CapturedSelection: Equatable, Sendable {
     internal var clipFrames: [CGRect] = []
     /// The app reported the bounds and clip frames somewhere else; these are where Gloss worked out they are.
     internal var isPositionCorrected = false
+    /// The lines around the selection in its document, when the app reports them.
+    internal var context: SelectionContext?
     internal var source: Source
 }

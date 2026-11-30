@@ -471,7 +471,7 @@ internal final class AppCoordinator {
         )
         // An app that just turned its accessibility tree on may not expose the selection, or its position, yet.
         switch result {
-        case .unsupported, .text(_, bounds: .none, clipFrames: _, isCorrected: _):
+        case .unsupported, .text(_, bounds: .none, clipFrames: _, isCorrected: _, context: _):
             if await reader.isTreeWarmingUp(for: processID) {
                 try await Task.sleep(for: Self.treeRetryDelay)
                 result = try await reader.readSelection(
@@ -485,7 +485,7 @@ internal final class AppCoordinator {
         }
 
         switch result {
-        case .text(let text, let bounds, let clipFrames, let isCorrected):
+        case .text(let text, let bounds, let clipFrames, let isCorrected, let context):
             Self.logger.debug("Read \(text.count) characters through Accessibility")
             return .selection(CapturedSelection(
                 text: text,
@@ -493,6 +493,7 @@ internal final class AppCoordinator {
                 bounds: bounds,
                 clipFrames: clipFrames,
                 isPositionCorrected: isCorrected,
+                context: context,
                 source: .accessibility
             ))
         case .empty:
@@ -535,9 +536,12 @@ internal final class AppCoordinator {
             return
         }
 
-        switch TriggerRule.evaluate(text, settings: settings) {
+        switch TriggerRule.evaluate(text, context: selection.context, settings: settings) {
         case .ignore:
             Self.logger.debug("Ignored \(text.count) characters: not a language to translate")
+            return
+        case .code:
+            Self.logger.debug("Ignored \(text.count) characters: code")
             return
         case .translate(let language):
             Self.logger.debug("Translating \(text.count) characters from \(language.rawValue, privacy: .public)")

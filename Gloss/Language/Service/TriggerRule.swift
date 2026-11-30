@@ -16,6 +16,8 @@ internal enum TriggerRule {
         case translate(HyMTLanguage)
         /// Not a language to translate (or not prose at all).
         case ignore
+        /// Source code, which isn't translated.
+        case code
     }
 
     /// Detection only needs the beginning of long selections.
@@ -23,10 +25,16 @@ internal enum TriggerRule {
 
     /// - Parameters:
     ///   - text: Trimmed selected text.
+    ///   - context: The lines around the selection in its document, when its app reports them.
     ///   - settings: The user's settings.
-    /// - Returns: Translate when the text is detected as one of the languages to translate and differs from the
+    /// - Returns: Translate when the text is prose in one of the languages to translate and differs from the
     ///   target language.
-    internal static func evaluate(_ text: String, settings: GlossSettings) -> Decision {
+    internal static func evaluate(
+        _ text: String,
+        context: SelectionContext? = nil,
+        settings: GlossSettings
+    ) -> Decision {
+        guard !CodeDetector.isCode(text, context: context) else { return .code }
         let sample = String(text.prefix(detectionPrefixLength))
         guard let language = LanguageDetector.detect(sample, preferring: settings.triggerLanguages),
               settings.triggerLanguages.contains(language),

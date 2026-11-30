@@ -17,6 +17,17 @@ struct TriggerRuleTests {
         #expect(TriggerRule.evaluate("The weather is lovely today.", settings: .default) == .translate(.english))
     }
 
+    @Test func testCodeIsNotTranslated() {
+        #expect(TriggerRule.evaluate("let name = user.displayName ?? \"\"", settings: .default) == .code)
+    }
+
+    /// `settings` is a word and a variable; in a line of code it is the variable.
+    @Test func testAWordTakenOutOfALineOfCodeIsNotTranslated() {
+        let context = SelectionContext(text: "let settings = settingsStore.settings", selectionOffset: 4)
+        #expect(TriggerRule.evaluate("settings", context: context, settings: .default) == .code)
+        #expect(TriggerRule.evaluate("settings", settings: .default) == .translate(.english))
+    }
+
     @Test func testTargetLanguageIsIgnored() {
         #expect(TriggerRule.evaluate(Self.chineseSentence, settings: .default) == .ignore)
     }

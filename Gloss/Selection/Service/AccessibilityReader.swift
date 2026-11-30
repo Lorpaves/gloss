@@ -33,8 +33,9 @@ internal actor AccessibilityReader {
     internal enum ReadResult: Sendable {
         /// Selected text and, when the app reports them, its bounds and the frames of what clips it (the scroll
         /// areas it sits in, or its window), in Quartz coordinates. `isCorrected` tells that the app reported
-        /// them somewhere else and Gloss worked out where they are.
-        case text(String, bounds: CGRect?, clipFrames: [CGRect], isCorrected: Bool)
+        /// them somewhere else and Gloss worked out where they are. `context` holds the lines around the
+        /// selection, for telling code from prose.
+        case text(String, bounds: CGRect?, clipFrames: [CGRect], isCorrected: Bool, context: SelectionContext?)
         /// The app answered and nothing is selected, or the focus is in a password field.
         case empty
         /// The app doesn't expose its selection through Accessibility.
@@ -117,6 +118,12 @@ internal actor AccessibilityReader {
     /// How far up to look for the scroll areas that clip a selection; text in a web page can sit dozens of levels
     /// below its window.
     private static let maximumClipAncestors = 60
+    /// How many lines before and after a selection are read along with it, and how long they may be together:
+    /// a file without line breaks (minified code) is one line of megabytes.
+    private static let contextLineReach = 3
+    private static let maximumContextLength = 4000
+    /// No document has more characters or lines than this; larger answers are placeholders or mistakes.
+    private static let largestPlausibleOffset = Int(Int32.max)
     /// Waits before asking a web view again while it connects the accessibility of its page (see ``hitTest(_:)``
     /// and ``focusedElement(of:asksAgain:)``); it usually answers the second time, some 20 ms later.
     private static let connectionRetryDelays: [Duration] = [
@@ -246,17 +253,18 @@ internal actor AccessibilityReader {
             }
             switch selectedText(of: candidate.element) {
             case .text(let text):
+                let context = selectionContext(of: candidate.element)
                 // Only a selection with bounds can be followed.
                 guard let bounds = selectionBounds(of: candidate.element) else {
                     trackedSelection = nil
-                    return .text(text, bounds: nil, clipFrames: [], isCorrected: false)
+                    return .text(text, bounds: nil, clipFrames: [], isCorrected: false, context: context)
                 }
                 let surroundings = surroundings(of: candidate.element)
                 guard let location = locate(bounds, in: surroundings) else {
                     // The text is right; where the app says it is can't be, and nothing tells where it is.
                     Self.logger.debug("Process \(processID) reports its selection outside its window; position ignored")
                     trackedSelection = nil
-                    return .text(text, bounds: nil, clipFrames: [], isCorrected: false)
+                    return .text(text, bounds: nil, clipFrames: [], isCorrected: false, context: context)
                 }
                 if let correction = location.correction {
                     Self.logger.debug(
@@ -268,7 +276,8 @@ internal actor AccessibilityReader {
                     text,
                     bounds: location.bounds,
                     clipFrames: location.clipFrames,
-                    isCorrected: location.correction != nil
+                    isCorrected: location.correction != nil,
+                    context: context
                 )
             case .empty:
                 if candidate.isPressed {
@@ -453,6 +462,87 @@ internal actor AccessibilityReader {
             return rect
         }
         return nil
+    }
+
+    /// The lines of the document around the selection in `element`: its own line and a few before and after.
+    ///
+    /// Text views and editors number their lines; web pages don't, and get no context.
+    private func selectionContext(of element: AXUIElement) -> SelectionContext? {
+        guard let selected = range(from: attribute(element, kAXSelectedTextRangeAttribute)),
+              let line = parameterizedAttribute(
+                  element,
+                  kAXLineForIndexParameterizedAttribute,
+                  parameter: NSNumber(value: selected.location)
+              ) as? Int,
+              Self.isUsableLineNumber(line),
+              let ownLine = lineRange(line, in: element)
+        else { return nil }
+        // The farthest lines that exist on either side; a document may end before the reach does.
+        var first = ownLine
+        var last = ownLine
+        for distance in (1...Self.contextLineReach).reversed() {
+            if line >= distance, let range = lineRange(line - distance, in: element) {
+                first = range
+                break
+            }
+        }
+        for distance in (1...Self.contextLineReach).reversed() {
+            if let range = lineRange(line + distance, in: element) {
+                last = range
+                break
+            }
+        }
+        guard var lines = Self.contextRange(
+            from: first,
+            through: last,
+            ownLine: ownLine,
+            selected: selected,
+            maximumLength: Self.maximumContextLength
+        ),
+            let value = AXValueCreate(.cfRange, &lines),
+            let text = parameterizedAttribute(element, kAXStringForRangeParameterizedAttribute, parameter: value) as? String
+        else { return nil }
+        return SelectionContext(text: text, selectionOffset: selected.location - lines.location)
+    }
+
+    /// The range of characters that line number `line` of a text element covers.
+    private func lineRange(_ line: Int, in element: AXUIElement) -> CFRange? {
+        range(from: parameterizedAttribute(element, kAXRangeForLineParameterizedAttribute, parameter: NSNumber(value: line)))
+    }
+
+    /// Whether a line number an app answered can be counted with. Apps answer whatever they like: one that has no
+    /// line for a position answers `NSNotFound`, the largest number there is, and adding to that overflows.
+    internal nonisolated static func isUsableLineNumber(_ line: Int) -> Bool {
+        (0...largestPlausibleOffset).contains(line)
+    }
+
+    /// The characters to read as the context of a selection, worked out from the ranges an app answered for its
+    /// lines. Nothing in them is taken on trust: they may be negative, absurdly large or not hold the selection.
+    /// - Parameters:
+    ///   - first: The first line of the context.
+    ///   - last: Its last line.
+    ///   - ownLine: The line the selection starts in, read alone when all of them together are too long.
+    ///   - selected: The selection.
+    ///   - maximumLength: The most characters to read.
+    /// - Returns: The range, or `nil` when the answers make no sense or even one line is too long.
+    internal nonisolated static func contextRange(
+        from first: CFRange,
+        through last: CFRange,
+        ownLine: CFRange,
+        selected: CFRange,
+        maximumLength: Int
+    ) -> CFRange? {
+        guard [first, last, ownLine, selected].allSatisfy({ range in
+            (0...largestPlausibleOffset).contains(range.location) && (0...largestPlausibleOffset).contains(range.length)
+        }) else { return nil }
+        var lines = CFRange(location: first.location, length: last.location + last.length - first.location)
+        if lines.length <= 0 || lines.length > maximumLength {
+            lines = ownLine
+        }
+        guard lines.length > 0, lines.length <= maximumLength,
+              selected.location >= lines.location, selected.location <= lines.location + lines.length
+        else { return nil }
+        return lines
     }
 
     /// Every scroll area above `element` and its window: whatever clips the text when it scrolls out of view.
@@ -720,6 +810,14 @@ internal actor AccessibilityReader {
         var size = CGSize.zero
         guard AXValueGetType(axValue) == .cgSize, AXValueGetValue(axValue, .cgSize, &size) else { return nil }
         return size
+    }
+
+    private func range(from value: CFTypeRef?) -> CFRange? {
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        let axValue = unsafeDowncast(value, to: AXValue.self)
+        var range = CFRange()
+        guard AXValueGetType(axValue) == .cfRange, AXValueGetValue(axValue, .cfRange, &range) else { return nil }
+        return range
     }
 
     private func rect(from value: CFTypeRef?) -> CGRect? {
