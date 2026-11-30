@@ -72,6 +72,19 @@ struct CodeDetectorTests {
         #expect(!CodeDetector.isCode(text))
     }
 
+    @Test(arguments: ["## Install", "### 纯本地流式翻译", "## インストール", "#### Smart Language Detection"])
+    func testAMarkdownHeadingIsProse(heading: String) {
+        #expect(!CodeDetector.isCode(heading))
+    }
+
+    @Test(arguments: [
+        "In „Datenschutz & Sicherheit“ auf „Immer erlauben“ setzen",
+        "Wähle »Immer erlauben« in den ›Einstellungen‹"
+    ])
+    func testWordsInTheQuotationMarksOfOtherLanguagesAreProse(text: String) {
+        #expect(!CodeDetector.isCode(text))
+    }
+
     @Test(arguments: [
         "// Typing replaces what Shift selected.",
         "/// - Parameter found: Whether anything was selected.",

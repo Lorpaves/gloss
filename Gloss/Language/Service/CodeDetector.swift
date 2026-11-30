@@ -43,10 +43,11 @@ internal enum CodeDetector {
     /// How many plain words a line without anything of code in it needs to count as prose for certain.
     private static let wordsOfCertainProse = 5
 
-    /// Punctuation that opens or closes a word in prose.
-    private static let openers: Set<Character> = ["(", "[", "\"", "'", "“", "‘", "«", "`", "*"]
+    /// Punctuation that opens or closes a word in prose. Quotation marks go either way round: German writes „so“,
+    /// Danish »so«.
+    private static let openers: Set<Character> = ["(", "[", "\"", "'", "“", "‘", "„", "‚", "«", "»", "‹", "›", "`", "*"]
     private static let closers: Set<Character> = [
-        ")", "]", "\"", "'", "”", "’", "»", "`", "*", ".", ",", ";", ":", "!", "?", "…"
+        ")", "]", "\"", "'", "”", "’", "“", "‘", "»", "«", "›", "‹", "`", "*", ".", ",", ";", ":", "!", "?", "…"
     ]
     private static let codeSymbols: Set<Character> = [
         "{", "}", "[", "]", "(", ")", "<", ">", "=", "+", "*", "%", "&", "|", "^", "~", "\\", ";", ":", "@", "#", "$", "`"
@@ -233,7 +234,8 @@ internal enum CodeDetector {
         if let marker = commentMarkers.first(where: { trimmed.hasPrefix($0) }) {
             body = trimmed.dropFirst(marker.count)
         } else if let marker = spacedCommentMarkers.first(where: { trimmed.hasPrefix($0) }) {
-            let rest = trimmed.dropFirst(marker.count)
+            // Several "#" mark a heading in Markdown, or a comment in scripts, the way one does.
+            let rest = marker == "#" ? trimmed.drop(while: { $0 == "#" }) : trimmed.dropFirst(marker.count)
             if rest.first?.isWhitespace ?? true {
                 body = rest
             }
