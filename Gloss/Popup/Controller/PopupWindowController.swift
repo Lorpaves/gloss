@@ -36,6 +36,8 @@ internal final class PopupWindowController {
     private var shadowMargin: CGFloat = 0
     /// The selection is scrolled out of view; the popup comes back when it does.
     private var isHiddenWhileScrolledAway = false
+    /// Whether Esc closes the popup instead of reaching the app (see ``present(anchor:leadingX:followsSelection:swallowsEscape:)``).
+    private var swallowsEscape = true
     /// How far the popup was from its new place when the current glide started; nothing is left of it at the end.
     private var glideOffset = CGVector.zero
     private var glideStart = ContinuousClock.now
@@ -90,7 +92,10 @@ internal final class PopupWindowController {
     ///   - anchor: Selection bounds, or the span of the press (Cocoa coordinates).
     ///   - leadingX: Preferred left edge of the popup.
     ///   - followsSelection: Whether `anchor` is a real selection the popup can keep following.
-    internal func present(anchor: CGRect, leadingX: CGFloat, followsSelection: Bool) {
+    ///   - swallowsEscape: Whether Esc closes the popup without reaching the app. A selection made in an editor's
+    ///     vim mode leaves Esc to the editor, where it ends the selection, and the popup with it.
+    internal func present(anchor: CGRect, leadingX: CGFloat, followsSelection: Bool, swallowsEscape: Bool = true) {
+        self.swallowsEscape = swallowsEscape
         if !(model.isPinned && isPresented) {
             let screenFrames = NSScreen.screens.map(\.frame)
             let screenFrame = ScreenGeometry.frame(showingMostOf: anchor, in: screenFrames)
@@ -246,9 +251,10 @@ internal final class PopupWindowController {
         updateEscapeInterception()
     }
 
-    /// Esc closes an unpinned popup on screen; a pinned or scrolled-away one lets Esc through to the app.
+    /// Esc closes an unpinned popup on screen; a pinned or scrolled-away one lets Esc through to the app, and so
+    /// does one whose selection Esc ends.
     private func updateEscapeInterception() {
-        let shouldIntercept = isPresented && !isHiddenWhileScrolledAway && !model.isPinned
+        let shouldIntercept = isPresented && !isHiddenWhileScrolledAway && !model.isPinned && swallowsEscape
         escapeInterceptor.isArmed = shouldIntercept
         if shouldIntercept {
             escapeInterceptor.start()

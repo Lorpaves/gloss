@@ -13,6 +13,9 @@ internal enum SelectionKey: Equatable, Sendable {
     case selectAll
     /// Shift with an arrow key, Home, End, Page Up or Page Down, alone or with ⌥ or ⌘, which extends the selection.
     case extend
+    /// `v`, `V` or ⌃V, which start a visual selection in an editor's vim mode, and the keys typed after one of
+    /// them, which may be the motions that extend it.
+    case visual
 
     // MARK: - Properties
 
@@ -24,7 +27,17 @@ internal enum SelectionKey: Equatable, Sendable {
             .milliseconds(200)
         case .extend:
             .milliseconds(120)
+        case .visual:
+            // Motions come in quick runs (`vjjj`, `v3w`), and each key puts off the read of the one before, so
+            // this is how long the keys have to rest before the selection counts as made.
+            .milliseconds(350)
         }
+    }
+
+    /// The fewest characters a selection of this kind has to have. `v` alone already selects the character under
+    /// the cursor, before any motion has said what to select.
+    internal var minimumLength: Int {
+        self == .visual ? 2 : 1
     }
 
     /// Arrow keys, Home, End, Page Up and Page Down. Unlike letters, these sit on the same keys in every layout.
@@ -45,6 +58,11 @@ internal enum SelectionKey: Equatable, Sendable {
         // ⌃ with the arrow keys switches Spaces and windows.
         if modifiers.contains(.shift), !modifiers.contains(.control), navigationKeyCodes.contains(keyCode) {
             return .extend
+        }
+        // `v` selects by character, `V` (Shift) by line, ⌃V by block.
+        if modifiers == [] || modifiers == .shift || modifiers == .control,
+           characters?.caseInsensitiveCompare("v") == .orderedSame {
+            return .visual
         }
         return nil
     }

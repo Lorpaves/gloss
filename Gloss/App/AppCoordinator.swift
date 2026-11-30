@@ -51,6 +51,8 @@ internal final class AppCoordinator {
     /// scrolled.
     @ObservationIgnored private var lastTrackedBounds: CGRect?
     @ObservationIgnored private var lastSelectionMovement: ContinuousClock.Instant?
+    /// The popup is showing a selection made in an editor's vim mode; it closes when that selection ends.
+    @ObservationIgnored private var isShowingVisualSelection = false
     @ObservationIgnored private var permissionTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var isCapturing = false
@@ -61,6 +63,14 @@ internal final class AppCoordinator {
     private static let readBudget = Duration.milliseconds(1200)
     /// Wait before asking an Electron app again while it builds its accessibility tree.
     private static let treeRetryDelay = Duration.milliseconds(350)
+    /// Wait before asking again for a selection made in vim's visual mode that reads as nothing selected: an editor
+    /// may report the selection a moment after the key.
+    private static let visualRetryDelay = Duration.milliseconds(250)
+    /// Waits before asking again while such a selection can't be read at all: VS Code has no focused element for
+    /// up to a second after it has redrawn what it reports.
+    private static let visualRetryDelaysWhileUnreadable: [Duration] = [
+        .milliseconds(200), .milliseconds(300), .milliseconds(400)
+    ]
     /// How often the popup re-reads where its selection is while it stays put.
     private static let followInterval = Duration.milliseconds(100)
     /// The same while the selection is moving: about once per display frame.
@@ -374,9 +384,41 @@ internal final class AppCoordinator {
     private func capture(_ key: SelectionKey, settings: GlossSettings) async {
         do {
             try await Task.sleep(for: key.settleDelay)
-            guard let selection = try await readKeyboardSelection(settings: settings) else { return }
+            Self.logger.debug("Reading the selection after keys (\(String(describing: key), privacy: .public))")
+            var read = try await readKeyboardSelection(key, settings: settings)
+            if key == .visual {
+                for delay in Self.visualRetryDelaysWhileUnreadable {
+                    guard case .unsupported = read else { break }
+                    try await Task.sleep(for: delay)
+                    read = try await readKeyboardSelection(key, settings: settings)
+                }
+                if case .nothing = read {
+                    try await Task.sleep(for: Self.visualRetryDelay)
+                    read = try await readKeyboardSelection(key, settings: settings)
+                }
+            }
             try Task.checkCancellation()
-            show(selection, press: nil, settings: settings)
+            guard case .selection(let selection) = read else {
+                if case .unsupported = read {
+                    Self.logger.debug("Selection not readable through Accessibility; copy fallback not used for keys")
+                }
+                if key == .visual {
+                    monitor.visualSelectionWasRead(found: false)
+                    closeVisualSelectionPopup()
+                }
+                return
+            }
+            if key == .visual {
+                monitor.visualSelectionWasRead(found: true)
+            }
+            var isShown = false
+            if selection.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= key.minimumLength {
+                isShown = show(selection, press: nil, key: key, settings: settings)
+            }
+            if key == .visual, !isShown {
+                // The selection changed into one that isn't translated.
+                closeVisualSelectionPopup()
+            }
         } catch is CancellationError {
             // A newer press or key replaced this one.
             return
@@ -438,35 +480,44 @@ internal final class AppCoordinator {
     ///
     /// Only through Accessibility: ⌘A or Shift with the arrow keys in a list selects rows, and the Copy menu would
     /// then copy those.
-    private func readKeyboardSelection(settings: GlossSettings) async throws -> CapturedSelection? {
+    private func readKeyboardSelection(_ key: SelectionKey, settings: GlossSettings) async throws -> AccessibilityRead {
         let frontmostProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard let processID = await reader.focusedProcessID(frontmostProcessID: frontmostProcessID),
               processID != ProcessInfo.processInfo.processIdentifier
-        else { return nil }
+        else { return .nothing }
         let bundleID = NSRunningApplication(processIdentifier: processID)?.bundleIdentifier
         guard !settings.isExcluded(bundleID) else {
             Self.logger.debug("Ignored keys in excluded app \(bundleID ?? "?", privacy: .public)")
-            return nil
+            return .nothing
         }
-        switch try await accessibilitySelection(processID: processID, near: nil) {
-        case .selection(let selection):
-            return selection
-        case .nothing:
-            return nil
-        case .unsupported:
-            Self.logger.debug("Selection not readable through Accessibility; copy fallback not used for keys")
-            return nil
-        }
+        return try await accessibilitySelection(processID: processID, near: nil, skipsTextFields: key == .visual)
+    }
+
+    /// Closes the popup of a selection made in an editor's vim mode, once that selection is gone or has changed
+    /// into one that isn't translated.
+    private func closeVisualSelectionPopup() {
+        guard isShowingVisualSelection else { return }
+        isShowingVisualSelection = false
+        guard popup.isPresented else { return }
+        Self.logger.debug("Visual selection ended; closing the popup")
+        popup.dismissUnlessPinned()
+        stopFollowing()
     }
 
     /// Reads an app's selection through Accessibility.
     /// - Parameters:
     ///   - processID: The app.
     ///   - point: Where the press ended (Quartz coordinates); `nil` for a selection made with the keyboard.
-    private func accessibilitySelection(processID: pid_t, near point: CGPoint?) async throws -> AccessibilityRead {
+    ///   - skipsTextFields: Whether a focused single-line field counts as having nothing selected.
+    private func accessibilitySelection(
+        processID: pid_t,
+        near point: CGPoint?,
+        skipsTextFields: Bool = false
+    ) async throws -> AccessibilityRead {
         var result = try await reader.readSelection(
             processID: processID,
             near: point,
+            skipsTextFields: skipsTextFields,
             deadline: .now + Self.readBudget
         )
         // An app that just turned its accessibility tree on may not expose the selection, or its position, yet.
@@ -477,6 +528,7 @@ internal final class AppCoordinator {
                 result = try await reader.readSelection(
                     processID: processID,
                     near: point,
+                    skipsTextFields: skipsTextFields,
                     deadline: .now + Self.readBudget
                 )
             }
@@ -508,10 +560,19 @@ internal final class AppCoordinator {
     }
 
     /// Shows the popup for a selection.
-    /// - Parameter press: The press that made the selection; `nil` for one made with the keyboard.
-    private func show(_ selection: CapturedSelection, press: Press?, settings: GlossSettings) {
+    /// - Parameters:
+    ///   - press: The press that made the selection; `nil` for one made with the keyboard.
+    ///   - key: The key that made it; `nil` for one made with a press.
+    /// - Returns: Whether the popup is showing the selection now.
+    @discardableResult
+    private func show(
+        _ selection: CapturedSelection,
+        press: Press?,
+        key: SelectionKey? = nil,
+        settings: GlossSettings
+    ) -> Bool {
         let text = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         var bounds = selection.bounds
@@ -524,7 +585,7 @@ internal final class AppCoordinator {
             if !isNearPress {
                 guard selection.isPositionCorrected else {
                     Self.logger.debug("Ignored a selection far from the press (left over from earlier)")
-                    return
+                    return false
                 }
                 // A position Gloss had to work out may be wrong, and then this is the selection the press made.
                 Self.logger.debug("The worked-out position is far from the press; position ignored")
@@ -533,16 +594,16 @@ internal final class AppCoordinator {
             }
         }
         if popup.isPresented, popup.model.sourceText == text {
-            return
+            return true
         }
 
         switch TriggerRule.evaluate(text, context: selection.context, settings: settings) {
         case .ignore:
             Self.logger.debug("Ignored \(text.count) characters: not a language to translate")
-            return
+            return false
         case .code:
             Self.logger.debug("Ignored \(text.count) characters: code")
-            return
+            return false
         case .translate(let language):
             Self.logger.debug("Translating \(text.count) characters from \(language.rawValue, privacy: .public)")
             popup.model.translate(text, from: language, to: settings.targetLanguage)
@@ -566,12 +627,20 @@ internal final class AppCoordinator {
         } else {
             anchor = ScreenGeometry.keyboardAnchor(pointer: NSEvent.mouseLocation, windowFrame: windowFrame)
         }
-        popup.present(anchor: anchor, leadingX: anchor.minX - PopupLayout.contentInset, followsSelection: true)
+        // Esc ends a selection made in vim's visual mode, so it has to reach the editor.
+        isShowingVisualSelection = key == .visual
+        popup.present(
+            anchor: anchor,
+            leadingX: anchor.minX - PopupLayout.contentInset,
+            followsSelection: true,
+            swallowsEscape: key != .visual
+        )
         if selectionRect != nil {
             startFollowing(.accessibility(windowID: windowID))
         } else {
             startFollowing(.untracked(windowFrame: windowFrame))
         }
+        return true
     }
 
     // MARK: - Private: following the selection

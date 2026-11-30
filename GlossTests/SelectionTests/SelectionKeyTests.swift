@@ -33,7 +33,24 @@ struct SelectionKeyTests {
         #expect(SelectionKey.classify(keyCode: Key.right, characters: nil, modifiers: [.shift, modifier]) == .extend)
     }
 
+    @Test(arguments: [PointerModifiers(), PointerModifiers.shift, PointerModifiers.control])
+    func testVStartsAVisualSelectionByCharacterLineOrBlock(modifiers: PointerModifiers) {
+        let characters = modifiers == .shift ? "V" : "v"
+        #expect(SelectionKey.classify(keyCode: 9, characters: characters, modifiers: modifiers) == .visual)
+    }
+
+    /// `v` alone selects the character under the cursor, which says nothing yet about what to translate.
+    @Test func testVisualSelectionNeedsMoreThanTheCharacterUnderTheCursor() {
+        #expect(SelectionKey.visual.minimumLength == 2)
+        #expect(SelectionKey.extend.minimumLength == 1)
+    }
+
     // MARK: - Not selections
+
+    @Test(arguments: [PointerModifiers.command, PointerModifiers.option, [PointerModifiers.command, .shift]])
+    func testShortcutsWithVAreNotVisualSelections(modifiers: PointerModifiers) {
+        #expect(SelectionKey.classify(keyCode: 9, characters: "v", modifiers: modifiers) == nil)
+    }
 
     @Test func testArrowKeyAloneOnlyMovesTheCaret() {
         #expect(SelectionKey.classify(keyCode: Key.right, characters: nil, modifiers: []) == nil)

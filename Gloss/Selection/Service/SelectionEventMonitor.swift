@@ -72,6 +72,12 @@ internal final class SelectionEventMonitor {
         }
     }
 
+    /// Tells what a read asked for by ``SelectionKey/visual`` came to, so that typing stops asking for more.
+    /// - Parameter found: Whether anything was selected.
+    internal func visualSelectionWasRead(found: Bool) {
+        keyboard.visualSelectionWasRead(found: found)
+    }
+
     /// Stops monitoring (e.g. after Accessibility was revoked).
     internal func stop() {
         for monitor in monitors {
@@ -98,6 +104,8 @@ internal final class SelectionEventMonitor {
         } else {
             pendingDown = nil
         }
+        // A click ends a selection made in vim's visual mode, or starts one the press itself will report.
+        keyboard.visualSelectionEnded()
         continuation.yield(.pointerDown(sample))
     }
 

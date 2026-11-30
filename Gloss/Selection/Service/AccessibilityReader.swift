@@ -114,6 +114,9 @@ internal actor AccessibilityReader {
     private static let textRoles: Set<String> = [
         kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, kAXStaticTextRole, "AXWebArea"
     ]
+    /// Single-line fields, which select text on their own while the user types: an address bar selects the rest
+    /// of the address it suggests.
+    private static let textFieldRoles: Set<String> = [kAXTextFieldRole, kAXComboBoxRole]
     private static let maximumAncestors = 4
     /// How far up to look for the scroll areas that clip a selection; text in a web page can sit dozens of levels
     /// below its window.
@@ -209,6 +212,9 @@ internal actor AccessibilityReader {
     ///   - processID: The app that owns the selection.
     ///   - point: Mouse-up location (Quartz coordinates); `nil` for a selection made with the keyboard, which is
     ///     read from the focused element and a few of its ancestors.
+    ///   - skipsTextFields: Whether a focused single-line field counts as having nothing selected. A read that
+    ///     plain keys asked for (vim's visual mode) would otherwise take what such a field selects by itself for
+    ///     the user's selection.
     ///   - deadline: Stop asking a slow app after this instant.
     /// - Returns: The selection, or why there is none. "Nothing selected" only counts when the element the user
     ///   pressed says so: the focused element may be elsewhere (in Chrome it's often the address bar), so its
@@ -217,6 +223,7 @@ internal actor AccessibilityReader {
     internal func readSelection(
         processID: pid_t,
         near point: CGPoint?,
+        skipsTextFields: Bool = false,
         deadline: ContinuousClock.Instant
     ) async throws -> ReadResult {
         let app = AXUIElementCreateApplication(processID)
@@ -226,6 +233,11 @@ internal actor AccessibilityReader {
             return .apiDisabled
         }
         try Task.checkCancellation()
+        if skipsTextFields,
+           let role = focused.flatMap({ string($0, kAXRoleAttribute) }),
+           Self.textFieldRoles.contains(role) {
+            return .empty
+        }
         var pressed: [AXUIElement] = []
         if let point {
             let hit = await hitTest(point).element
